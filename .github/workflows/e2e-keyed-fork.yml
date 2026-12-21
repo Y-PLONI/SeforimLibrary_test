@@ -1,0 +1,94 @@
+name: Keyed layout end to end (fork)
+
+# The keyed layout end to end, in a fork only: a skeleton library (e2e_skeleton.py) is built by
+# build_library_vectors.sh on a hosted runner and published under the family's real names, so
+# a device pointed at the fork downloads, installs and searches it exactly as it would upstream.
+# Run with mode base on the first library tag, then with mode auto on the next: the test state
+# (ledger, rotation, key files, quantizer) carries over between the two runs in the Actions cache.
+# Releases made with this workflow's token start no other workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'The library release to build, v<N>-<timestamp>'
+        required: true
+      mode:
+        description: 'base for the first run, auto for the next (base + delta)'
+        required: true
+        default: base
+        type: choice
+        options: [base, auto]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: e2e-keyed-fork
+  cancel-in-progress: false
+
+jobs:
+  e2e:
+    if: github.repository != 'Otzaria/SeforimLibrary'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      MODE: ${{ inputs.mode }}
+      KEYED_TEST_PREFIX: vectors-daas-p256-windows-
+      LIBRARY_VECTORS_PRERELEASE: ${{ vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}
+      STATE: /home/runner/otzaria-vectors-e2etest
+      VECTORS_TORCH_PIN: torch==2.9.1+cpu
+      VECTORS_WHEELS: https://download.pytorch.org/whl/cpu/torch/
+      PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cpu
+      VECTORS_BUILD_JOBS: 4
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: The library releases, each with its skeleton database
+        run: |
+          set -euo pipefail
+          for tag in v43-20261212161059 v44-20261218123905; do
+            v=${tag%%-*}; v=${v#v}
+            python3 .github/scripts/vectors/e2e_skeleton.py "$v" "$RUNNER_TEMP/seforim.db"
+            zstd -q -19 -f "$RUNNER_TEMP/seforim.db" -o "$RUNNER_TEMP/seforim.db.zst"
+            if ! gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" \
+                --notes "Skeleton library v$v of the keyed layout's end-to-end test (e2e_skeleton.py)."
+            fi
+            gh release upload "$tag" "$RUNNER_TEMP/seforim.db.zst" -R "$GITHUB_REPOSITORY" --clobber
+            echo "$tag: seforim.db.zst $(stat -c %s "$RUNNER_TEMP/seforim.db.zst") B"
+          done
+
+      - name: Restore the test state of the previous run
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /home/runner/otzaria-vectors-e2etest
+            !/home/runner/otzaria-vectors-e2etest/compiler-cache
+          key: e2e-keyed-state-${{ github.run_id }}
+          restore-keys: e2e-keyed-state-
+
+      - name: Bring the runner to the pins
+        run: bash .github/scripts/vectors/bootstrap_runner.sh --state "$STATE"
+
+      - name: Build and publish the vectors
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = auto ]; then
+            for kept in "$STATE/keys" "$STATE/ivf" "$STATE/ledger"; do
+              [ -d "$kept" ] || { echo "::error::$kept, the first run's kept state, is missing"; exit 1; }
+            done
+          fi
+          bash .github/scripts/vectors/build_library_vectors.sh --tag "$RELEASE_TAG" --mode "$MODE" \
+            --family daas-p256-e4l8-v2 --repo "$GITHUB_REPOSITORY" --state "$STATE"
+
+      - name: Keep the test state for the next run
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /home/runner/otzaria-vectors-e2etest
+            !/home/runner/otzaria-vectors-e2etest/compiler-cache
+          key: e2e-keyed-state-${{ github.run_id }}
